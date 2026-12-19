@@ -431,14 +431,23 @@ class BCAttn:
             self.log_scale = self.log_scale or bool(rb.clip.log_alpha)
         self.slot_widths = {}
         self.static_caps = {}
+        # Set once a slot's kernels cannot be compiled for this device's shared memory (a baked
+        # tile that does not fit). The layer then declines the BC path for every step rather than
+        # re-attempting a compile that cannot succeed
+        self._smem_declined = False
 
     def autosplit_prepare(self):
-        """Configure slots whose statics bound every served decode shape before autosplit measures."""
+        """Configure slots whose statics bound every served decode shape before autosplit measures.
+
+        A device that cannot stage one of the baked tiles declines the BC path here instead of
+        raising: the runtime callers already treat BCKernelTooLarge as "run the eager path", which
+        sizes its own tiles, so an unarmed graph is correct -- just slower."""
         regimes = (0, 1) if self.qsa else (0,)
         if self.hot is None:
             for r in regimes:
                 for b, q in ((1, 1), (MAX_BSZ, MAX_QLEN)):
-                    self._configure(b, q, True, r)
+                    if not self._configure_or_decline(b, q, True, r):
+                        return
             return
         slots = []
         caps = self.static_caps
@@ -456,7 +465,19 @@ class BCAttn:
                 if slot is not None and slot not in slots:
                     slots.append(slot)
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
-            self._configure(b, q, True, r)
+            if not self._configure_or_decline(b, q, True, r):
+                return
+
+    def _configure_or_decline(self, bsz: int, q_len: int, causal: bool, regime: int) -> bool:
+        """Configure one slot, reporting whether the BC path survived. False means the device's
+        shared memory cannot fit a baked tile; every further slot is skipped and sparse_attend
+        returns None from then on."""
+        try:
+            self._configure(bsz, q_len, causal, regime)
+            return True
+        except BCKernelTooLarge:
+            self._smem_declined = True
+            return False
 
     def _dense_geometry(self, bsz: int, q_len: int):
         import triton
@@ -995,10 +1016,11 @@ class BCAttn:
         # position source, block-table pointer/width, split configuration -- is a runtime
         # argument patched into the graph
         skey = (tuple(inv_freq.shape) if inv_freq is not None else None, causal)
-        if self.slot_widths.get((bsz, q_len, regime), ...) != skey:
+        if not self._smem_declined and self.slot_widths.get((bsz, q_len, regime), ...) != skey:
             try:
                 self._configure(bsz, q_len, causal, regime)
             except BCKernelTooLarge:
+                self._smem_declined = True
                 return None   # eager path sizes its own tiles
             self.slot_widths[(bsz, q_len, regime)] = skey
         # The decode kernels are compiled with 16-byte divisibility on their pointers (vectorized
